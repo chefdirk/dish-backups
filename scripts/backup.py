@@ -4,14 +4,24 @@ dish — Dagelijkse DB backup naar Google Drive.
 Workflow:
 1. pg_dump → gecomprimeerd .sql.gz bestand lokaal
 2. Upload naar Google Drive folder via service account
-3. Verwijder backups ouder dan 30 dagen uit Drive
+3. Foto's en pdf's uit Supabase Storage → dish-bestanden-<datum>-<code>.tar.gz,
+   enkel als er sinds de vorige keer iets wijzigde (de code hoort bij de inhoud)
+4. Verwijder backups ouder dan 30 dagen uit Drive
+
+Deze repo en de logs zijn publiek: druk nooit bestandsnamen, links of geheimen af.
 """
 
 import gzip
+import hashlib
+import io
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -22,10 +32,13 @@ from googleapiclient.http import MediaFileUpload
 
 RETENTION_DAYS = 30
 BACKUP_PREFIX = "dish-"
+BESTANDEN_PREFIX = "dish-bestanden-"
+BESTANDEN_URL = "https://qwvmjwdnnmgxbxbxfmhh.supabase.co/functions/v1/bestanden-backup"
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 # Expliciet pad naar pg_dump 17 — runner heeft v16 als default op PATH
 PG_DUMP_BIN = "/usr/lib/postgresql/17/bin/pg_dump"
+PSQL_BIN = "/usr/lib/postgresql/17/bin/psql"
 
 
 def fail(message: str, exit_code: int = 1) -> None:
@@ -89,7 +102,95 @@ def upload_to_drive(service, file_path: Path, folder_id: str) -> str:
     return result["id"]
 
 
-def cleanup_old_backups(service, folder_id: str, retention_days: int) -> None:
+def query(db_url: str, sql: str) -> str:
+    result = subprocess.run([PSQL_BIN, "-X", "-At", "-c", sql, db_url], capture_output=True, text=True)
+    if result.returncode != 0:
+        fail("Reading from the database failed.")
+    return result.stdout.strip()
+
+
+def list_storage(db_url: str) -> list[dict]:
+    raw = query(db_url, """
+        select coalesce(json_agg(json_build_object(
+            'bucket', bucket_id, 'naam', name, 'grootte', (metadata->>'size')::bigint,
+            'type', metadata->>'mimetype', 'etag', metadata->>'eTag') order by bucket_id, name), '[]')
+        from storage.objects where metadata is not null""")
+    return json.loads(raw)
+
+
+def signed_links(secret: str, bucket: str, names: list[str]) -> dict[str, str]:
+    request = urllib.request.Request(
+        BESTANDEN_URL,
+        data=json.dumps({"bucket": bucket, "namen": names}).encode(),
+        headers={"Content-Type": "application/json", "x-sync-secret": secret},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return {link["naam"]: link["url"] for link in json.load(response)["links"]}
+
+
+def download(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return response.read()
+
+
+def build_storage_archive(db_url: str, files: list[dict], output_path: Path) -> None:
+    """Alle bestanden in een tar.gz, onder <bucket>/<naam>, plus manifest.json."""
+    secret = query(db_url, "select decrypted_secret from vault.decrypted_secrets where name = 'yuki_sync_secret'")
+    links: dict[tuple[str, str], str] = {}
+    try:
+        for bucket in sorted({f["bucket"] for f in files}):
+            names = [f["naam"] for f in files if f["bucket"] == bucket]
+            for start in range(0, len(names), 200):
+                for name, url in signed_links(secret, bucket, names[start:start + 200]).items():
+                    links[(bucket, name)] = url
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            contents = list(pool.map(lambda f: download(links[(f["bucket"], f["naam"])]), files))
+    except Exception as exc:  # de fouttekst kan een link bevatten: enkel de soort tonen
+        fail(f"Downloading storage files failed: {type(exc).__name__}")
+
+    wrong = sum(1 for f, content in zip(files, contents) if len(content) != f["grootte"])
+    if wrong:
+        fail(f"{wrong} storage files have an unexpected size.")
+
+    with tarfile.open(output_path, "w:gz") as archive:
+        manifest = json.dumps(files, ensure_ascii=False, indent=1).encode()
+        for name, content in [("manifest.json", manifest)] + [
+            (f"{f['bucket']}/{f['naam']}", content) for f, content in zip(files, contents)
+        ]:
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+
+
+def backup_storage(service, db_url: str, folder_id: str, workdir: Path, timestamp: str) -> str:
+    """Geeft het Drive-id van de back-up die bij de huidige bestanden hoort."""
+    files = list_storage(db_url)
+    if not files:
+        fail("No storage files found.")
+    code = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:12]
+    log(f"Storage: {len(files)} files, {sum(f['grootte'] for f in files):,} bytes")
+
+    try:
+        existing = service.files().list(
+            q=f"'{folder_id}' in parents and name contains '{BESTANDEN_PREFIX}' and trashed = false",
+            fields="files(id, name)",
+            pageSize=1000,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute()
+    except HttpError as exc:
+        fail(f"Could not list storage backups: {exc}")
+    for f in existing.get("files", []):
+        if f["name"].endswith(f"-{code}.tar.gz"):
+            log(f"Storage unchanged since {f['name']}, no new upload.")
+            return f["id"]
+
+    path = workdir / f"{BESTANDEN_PREFIX}{timestamp}-{code}.tar.gz"
+    build_storage_archive(db_url, files, path)
+    return upload_to_drive(service, path, folder_id)
+
+
+def cleanup_old_backups(service, folder_id: str, retention_days: int, keep_id: str) -> None:
     log(f"Cleaning up backups older than {retention_days} days...")
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
 
@@ -113,7 +214,7 @@ def cleanup_old_backups(service, folder_id: str, retention_days: int) -> None:
     deleted = 0
     for f in response.get("files", []):
         created = datetime.fromisoformat(f["createdTime"].replace("Z", "+00:00"))
-        if created < cutoff:
+        if created < cutoff and f["id"] != keep_id:
             try:
                 service.files().delete(fileId=f["id"], supportsAllDrives=True).execute()
                 log(f"Deleted old backup: {f['name']}")
@@ -141,7 +242,8 @@ def main() -> None:
 
     service = get_drive_service()
     upload_to_drive(service, backup_path, folder_id)
-    cleanup_old_backups(service, folder_id, RETENTION_DAYS)
+    storage_id = backup_storage(service, db_url, folder_id, workdir, timestamp)
+    cleanup_old_backups(service, folder_id, RETENTION_DAYS, storage_id)
 
     log("Backup completed successfully.")
 
