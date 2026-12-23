@@ -5,7 +5,8 @@ Workflow:
 1. pg_dump → gecomprimeerd .sql.gz bestand lokaal
 2. Upload naar Google Drive folder via service account
 3. Foto's en pdf's uit Supabase Storage → dish-bestanden-<datum>-<code>.tar.gz,
-   enkel als er sinds de vorige keer iets wijzigde (de code hoort bij de inhoud)
+   enkel als er sinds de vorige keer iets wijzigde (de code hoort bij de inhoud).
+   Elke keer lezen we het archief terug van Drive en kijken we na of het volledig is
 4. Verwijder backups ouder dan 30 dagen uit Drive
 
 Deze repo en de logs zijn publiek: druk nooit bestandsnamen, links of geheimen af.
@@ -28,7 +29,7 @@ from pathlib import Path
 from google.auth import default as google_auth_default
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaFileUpload
+from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 RETENTION_DAYS = 30
 BACKUP_PREFIX = "dish-"
@@ -162,6 +163,35 @@ def build_storage_archive(db_url: str, files: list[dict], output_path: Path) -> 
             archive.addfile(info, io.BytesIO(content))
 
 
+def verify_storage_archive(service, file_id: str, files: list[dict]) -> None:
+    """Haalt het archief terug van Drive en kijkt na of elk bestand er volledig in zit."""
+    buffer = io.BytesIO()
+    try:
+        downloader = MediaIoBaseDownload(buffer, service.files().get_media(fileId=file_id, supportsAllDrives=True))
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+    except HttpError as exc:
+        fail(f"Reading the storage archive back failed: {exc}")
+    buffer.seek(0)
+    expected = {f"{f['bucket']}/{f['naam']}": f["grootte"] for f in files}
+    found: dict[str, int] = {}
+    manifest = None
+    try:
+        with tarfile.open(fileobj=buffer, mode="r:gz") as archive:
+            for member in archive:
+                content = archive.extractfile(member).read()
+                if member.name == "manifest.json":
+                    manifest = json.loads(content)
+                else:
+                    found[member.name] = len(content)
+    except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
+        fail(f"The storage archive on Drive is damaged: {type(exc).__name__}")
+    if manifest != files or found != expected:
+        fail("The storage archive on Drive does not match the storage files.")
+    log(f"Storage archive read back from Drive: {len(found)} files, all complete.")
+
+
 def backup_storage(service, db_url: str, folder_id: str, workdir: Path, timestamp: str) -> str:
     """Geeft het Drive-id van de back-up die bij de huidige bestanden hoort."""
     files = list_storage(db_url)
@@ -183,11 +213,14 @@ def backup_storage(service, db_url: str, folder_id: str, workdir: Path, timestam
     for f in existing.get("files", []):
         if f["name"].endswith(f"-{code}.tar.gz"):
             log(f"Storage unchanged since {f['name']}, no new upload.")
+            verify_storage_archive(service, f["id"], files)
             return f["id"]
 
     path = workdir / f"{BESTANDEN_PREFIX}{timestamp}-{code}.tar.gz"
     build_storage_archive(db_url, files, path)
-    return upload_to_drive(service, path, folder_id)
+    file_id = upload_to_drive(service, path, folder_id)
+    verify_storage_archive(service, file_id, files)
+    return file_id
 
 
 def cleanup_old_backups(service, folder_id: str, retention_days: int, keep_id: str) -> None:
