@@ -4,6 +4,11 @@ on:
     # Elke nacht om 03:00 UTC (= 04:00 Brussels in winter, 05:00 in zomer)
     - cron: '0 3 * * *'
   workflow_dispatch: # Manueel triggerbaar via Actions tab
+    inputs:
+      proef:
+        description: 'Extra kopie: dump teruglezen en het slot testen'
+        type: boolean
+        default: false
 permissions:
   contents: read
   id-token: write   # Vereist voor Workload Identity Federation
@@ -39,6 +44,12 @@ jobs:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
         run: python scripts/backup.py
+      - name: Extra kopie naar Backblaze
+        env:
+          B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: python scripts/extra_kopie.py ${{ inputs.proef && '--proef' || '' }}
       - name: Keepalive (reset 60-dagen inactiviteitsteller)
         if: always()
         env:
