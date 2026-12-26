@@ -8,6 +8,9 @@ Workflow:
    enkel als er sinds de vorige keer iets wijzigde (de code hoort bij de inhoud).
    Elke keer lezen we het archief terug van Drive en kijken we na of het volledig is
 4. Verwijder backups ouder dan 30 dagen uit Drive
+5. Het archief van Teamleader (duizenden pdf's die niet meer wijzigen) →
+   dish-teamleader-<datum>-<volgnummer>.tar met een .json ernaast. Elke nacht enkel wat
+   er nog niet in zat. Deze stukken horen samen en worden nooit opgekuist
 
 Deze repo en de logs zijn publiek: druk nooit bestandsnamen, links of geheimen af.
 """
@@ -34,6 +37,10 @@ from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 RETENTION_DAYS = 30
 BACKUP_PREFIX = "dish-"
 BESTANDEN_PREFIX = "dish-bestanden-"
+TEAMLEADER_PREFIX = "dish-teamleader-"
+TEAMLEADER_BUCKET = "teamleader"
+TEAMLEADER_CHUNK_BYTES = 150_000_000
+TEAMLEADER_CHUNK_FILES = 1000
 BESTANDEN_URL = "https://qwvmjwdnnmgxbxbxfmhh.supabase.co/functions/v1/bestanden-backup"
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
@@ -91,7 +98,7 @@ def get_drive_service():
 
 def upload_to_drive(service, file_path: Path, folder_id: str) -> str:
     log(f"Uploading {file_path.name} to Drive folder {folder_id}...")
-    media = MediaFileUpload(str(file_path), mimetype="application/gzip", resumable=True)
+    media = MediaFileUpload(str(file_path), mimetype="application/octet-stream" if file_path.suffix != ".gz" else "application/gzip", resumable=True)
     metadata = {"name": file_path.name, "parents": [folder_id]}
     try:
         result = service.files().create(
@@ -110,12 +117,13 @@ def query(db_url: str, sql: str) -> str:
     return result.stdout.strip()
 
 
-def list_storage(db_url: str) -> list[dict]:
-    raw = query(db_url, """
+def list_storage(db_url: str, teamleader: bool) -> list[dict]:
+    raw = query(db_url, f"""
         select coalesce(json_agg(json_build_object(
             'bucket', bucket_id, 'naam', name, 'grootte', (metadata->>'size')::bigint,
             'type', metadata->>'mimetype', 'etag', metadata->>'eTag') order by bucket_id, name), '[]')
-        from storage.objects where metadata is not null""")
+        from storage.objects where metadata is not null
+          and bucket_id {'=' if teamleader else '<>'} '{TEAMLEADER_BUCKET}'""")
     return json.loads(raw)
 
 
@@ -194,7 +202,7 @@ def verify_storage_archive(service, file_id: str, files: list[dict]) -> None:
 
 def backup_storage(service, db_url: str, folder_id: str, workdir: Path, timestamp: str) -> str:
     """Geeft het Drive-id van de back-up die bij de huidige bestanden hoort."""
-    files = list_storage(db_url)
+    files = list_storage(db_url, teamleader=False)
     if not files:
         fail("No storage files found.")
     code = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:12]
@@ -223,6 +231,112 @@ def backup_storage(service, db_url: str, folder_id: str, workdir: Path, timestam
     return file_id
 
 
+def list_teamleader_drive(service, folder_id: str) -> dict[str, dict]:
+    found: dict[str, dict] = {}
+    token = None
+    while True:
+        try:
+            page = service.files().list(
+                q=f"'{folder_id}' in parents and name contains '{TEAMLEADER_PREFIX}' and trashed = false",
+                fields="nextPageToken, files(id, name, md5Checksum)",
+                pageSize=1000,
+                pageToken=token,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            ).execute()
+        except HttpError as exc:
+            fail(f"Could not list Teamleader backups: {exc}")
+        found.update({f["name"]: f for f in page.get("files", [])})
+        token = page.get("nextPageToken")
+        if not token:
+            return found
+
+
+def teamleader_chunks(files: list[dict]):
+    chunk: list[dict] = []
+    size = 0
+    for f in files:
+        if chunk and (len(chunk) >= TEAMLEADER_CHUNK_FILES or size + f["grootte"] > TEAMLEADER_CHUNK_BYTES):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(f)
+        size += f["grootte"]
+    if chunk:
+        yield chunk
+
+
+def backup_teamleader(service, db_url: str, folder_id: str, workdir: Path) -> None:
+    """Bewaart enkel wat nog in geen enkel stuk op Drive zit, en kijkt de bestaande stukken na."""
+    files = list_storage(db_url, teamleader=True)
+    on_drive = list_teamleader_drive(service, folder_id)
+
+    # Een stuk telt pas als de .json er staat en het archief op Drive nog dezelfde inhoud heeft.
+    saved: set[tuple[str, str]] = set()
+    damaged = 0
+    for name, entry in on_drive.items():
+        if not name.endswith(".json"):
+            continue
+        try:
+            manifest = json.loads(service.files().get_media(fileId=entry["id"], supportsAllDrives=True).execute())
+        except (HttpError, ValueError) as exc:
+            fail(f"Reading a Teamleader manifest failed: {type(exc).__name__}")
+        archive = on_drive.get(name.removesuffix(".json") + ".tar")
+        if not archive or archive.get("md5Checksum") != manifest["md5"]:
+            damaged += 1
+            continue
+        saved.update((f["naam"], f["etag"]) for f in manifest["bestanden"])
+    if damaged:
+        log(f"::warning::{damaged} Teamleader archives are missing or damaged, their files are saved again.")
+
+    todo = [f for f in files if (f["naam"], f["etag"]) not in saved]
+    log(f"Teamleader: {len(files)} files, {len(todo)} not saved yet, {sum(f['grootte'] for f in todo):,} bytes")
+    if not todo:
+        return
+
+    secret = query(db_url, "select decrypted_secret from vault.decrypted_secrets where name = 'yuki_sync_secret'")
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M")
+    skipped = 0
+    for number, chunk in enumerate(teamleader_chunks(todo), start=1):
+        try:
+            links: dict[str, str] = {}
+            names = [f["naam"] for f in chunk]
+            for start in range(0, len(names), 200):
+                links.update(signed_links(secret, TEAMLEADER_BUCKET, names[start:start + 200]))
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                contents = list(pool.map(lambda f: download(links[f["naam"]]), chunk))
+        except Exception as exc:  # de fouttekst kan een link bevatten: enkel de soort tonen
+            fail(f"Downloading Teamleader files failed: {type(exc).__name__}")
+
+        # Een bestand dat net opnieuw opgehaald wordt, kan intussen gewijzigd zijn: volgende nacht.
+        good = [(f, content) for f, content in zip(chunk, contents) if len(content) == f["grootte"]]
+        skipped += len(chunk) - len(good)
+        if not good:
+            continue
+
+        base = f"{TEAMLEADER_PREFIX}{timestamp}-{number:03d}"
+        path = workdir / f"{base}.tar"
+        with tarfile.open(path, "w") as archive:
+            for f, content in good:
+                info = tarfile.TarInfo(f"{TEAMLEADER_BUCKET}/{f['naam']}")
+                info.size = len(content)
+                archive.addfile(info, io.BytesIO(content))
+        with open(path, "rb") as handle:
+            md5 = hashlib.file_digest(handle, "md5").hexdigest()
+        file_id = upload_to_drive(service, path, folder_id)
+        uploaded = service.files().get(fileId=file_id, fields="md5Checksum", supportsAllDrives=True).execute()
+        if uploaded.get("md5Checksum") != md5:
+            fail("A Teamleader archive on Drive does not match what was sent.")
+        path.unlink()
+
+        manifest_path = workdir / f"{base}.json"
+        manifest_path.write_text(json.dumps({"md5": md5, "bestanden": [f for f, _ in good]}, ensure_ascii=False))
+        upload_to_drive(service, manifest_path, folder_id)
+        manifest_path.unlink()
+        log(f"Teamleader part {number}: {len(good)} files saved.")
+    if skipped:
+        log(f"::warning::{skipped} Teamleader files changed during the backup, next run saves them.")
+
+
 def cleanup_old_backups(service, folder_id: str, retention_days: int, keep_id: str) -> None:
     log(f"Cleaning up backups older than {retention_days} days...")
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
@@ -247,7 +361,7 @@ def cleanup_old_backups(service, folder_id: str, retention_days: int, keep_id: s
     deleted = 0
     for f in response.get("files", []):
         created = datetime.fromisoformat(f["createdTime"].replace("Z", "+00:00"))
-        if created < cutoff and f["id"] != keep_id:
+        if created < cutoff and f["id"] != keep_id and not f["name"].startswith(TEAMLEADER_PREFIX):
             try:
                 service.files().delete(fileId=f["id"], supportsAllDrives=True).execute()
                 log(f"Deleted old backup: {f['name']}")
@@ -277,6 +391,7 @@ def main() -> None:
     upload_to_drive(service, backup_path, folder_id)
     storage_id = backup_storage(service, db_url, folder_id, workdir, timestamp)
     cleanup_old_backups(service, folder_id, RETENTION_DAYS, storage_id)
+    backup_teamleader(service, db_url, folder_id, workdir)
 
     log("Backup completed successfully.")
 
